@@ -204,6 +204,43 @@ function requireAuth(req, res, next) {
   next();
 }
 
+/** Optional auth: sets req.authEmail when a valid token is present,
+ *  otherwise leaves it null and lets the request continue as a guest. */
+function optionalAuth(req, res, next) {
+  const hdr = req.headers.authorization || '';
+  const m = hdr.match(/^Bearer\s+(\S+)$/i);
+  const found = m && userByToken(m[1]);
+  req.authEmail = found ? found.email : null;
+  next();
+}
+
+/* ------------------------------------------------------------------ */
+/* Guest access (AdSense fix — tools must be usable without a login)    */
+/*                                                                      */
+/* Generation endpoints accept guests. Guests get a smaller daily       */
+/* quota (3 images + 1 video) tracked per IP in the same usage store,   */
+/* keyed "guest:<sha256(ip) prefix>" so no raw IPs are persisted.       */
+/* Account users keep their normal quotas (6 images + 2 videos/day).    */
+/* ------------------------------------------------------------------ */
+const GUEST_DAILY_IMAGE_LIMIT = 3;
+const GUEST_DAILY_VIDEO_LIMIT = 1;
+const GUEST_KEY_PREFIX = 'guest:';
+
+function isGuestKey(key) {
+  return typeof key === 'string' && key.startsWith(GUEST_KEY_PREFIX);
+}
+
+function guestKeyFor(req) {
+  const fwd = (req.headers['x-forwarded-for'] || '').toString().split(',')[0].trim();
+  const ip = fwd || req.ip || (req.connection && req.connection.remoteAddress) || 'unknown';
+  return GUEST_KEY_PREFIX + crypto.createHash('sha256').update(ip).digest('hex').slice(0, 24);
+}
+
+/** Usage/quota key for a request: account email, or guest key when signed out. */
+function usageKeyFor(req) {
+  return req.authEmail || guestKeyFor(req);
+}
+
 /* ------------------------------------------------------------------ */
 /* Simple math CAPTCHA (anti-bot for login/register)                    */
 /*                                                                     */
@@ -999,6 +1036,7 @@ function saveCreations() { db.saveCreations(creationsStore); }
 
 /** Log one successful generation for the notebook. */
 function recordCreation(email, type, prompt, params) {
+  if (isGuestKey(email)) return; // guests have no account notebook — nothing saved
   const list = creationsStore.users[email] || [];
   list.push({
     type,
@@ -1029,6 +1067,13 @@ app.get('/api/my-creations', requireAuth, (req, res) => {
 
 const DAILY_IMAGE_LIMIT = 6;
 const DAILY_VIDEO_LIMIT = 2;
+
+/** Base daily limits for a usage key (guests get the smaller quota). */
+function baseLimitsFor(key) {
+  return isGuestKey(key)
+    ? { images: GUEST_DAILY_IMAGE_LIMIT, videos: GUEST_DAILY_VIDEO_LIMIT }
+    : { images: DAILY_IMAGE_LIMIT, videos: DAILY_VIDEO_LIMIT };
+}
 
 /* ------------------------------------------------------------------ */
 /* Rewarded ads (simulated for now)                                     */
@@ -1066,15 +1111,17 @@ function getUsage(email) {
 /** Check the limit WITHOUT recording. Returns {ok} or {ok:false,status,message}. */
 function checkLimit(email, type) {
   const rec = getUsage(email);
-  const baseLimit = type === 'image' ? DAILY_IMAGE_LIMIT : DAILY_VIDEO_LIMIT;
-  const bonus = type === 'image' ? (rec.bonusImages || 0) : (rec.bonusVideos || 0);
+  const baseLimit = baseLimitsFor(email)[type === 'image' ? 'images' : 'videos'];
+  const bonus = isGuestKey(email) ? 0 : (type === 'image' ? (rec.bonusImages || 0) : (rec.bonusVideos || 0));
   const limit = baseLimit + bonus;
   const used = type === 'image' ? rec.images : rec.videos;
   if (used >= limit) {
     return {
       ok: false,
       status: 429,
-      message: `Daily ${type} limit reached (${used}/${limit}). Watch an ad to earn extra credits, or try again tomorrow.`,
+      message: isGuestKey(email)
+        ? `Daily guest ${type} limit reached (${used}/${limit}). Create a free account for higher daily limits and saved creations, or try again tomorrow.`
+        : `Daily ${type} limit reached (${used}/${limit}). Watch an ad to earn extra credits, or try again tomorrow.`,
     };
   }
   return { ok: true };
@@ -1085,8 +1132,10 @@ function recordUsage(email, type) {
   const rec = getUsage(email);
   if (type === 'image') rec.images++; else rec.videos++;
   saveUsage();
-  const totalImages = DAILY_IMAGE_LIMIT + (rec.bonusImages || 0);
-  const totalVideos = DAILY_VIDEO_LIMIT + (rec.bonusVideos || 0);
+  const base = baseLimitsFor(email);
+  const guest = isGuestKey(email);
+  const totalImages = base.images + (guest ? 0 : (rec.bonusImages || 0));
+  const totalVideos = base.videos + (guest ? 0 : (rec.bonusVideos || 0));
   return {
     images: Math.max(0, totalImages - rec.images),
     videos: Math.max(0, totalVideos - rec.videos),
@@ -1098,13 +1147,14 @@ function recordUsage(email, type) {
 /** Credits snapshot for an account (no recording). */
 function creditsFor(email) {
   const rec = getUsage(email);
-  const bonusImages = rec.bonusImages || 0;
-  const bonusVideos = rec.bonusVideos || 0;
-  const totalImages = DAILY_IMAGE_LIMIT + bonusImages;
-  const totalVideos = DAILY_VIDEO_LIMIT + bonusVideos;
+  const base = baseLimitsFor(email);
+  const bonusImages = isGuestKey(email) ? 0 : (rec.bonusImages || 0);
+  const bonusVideos = isGuestKey(email) ? 0 : (rec.bonusVideos || 0);
+  const totalImages = base.images + bonusImages;
+  const totalVideos = base.videos + bonusVideos;
   return {
     email,
-    limits: { images: DAILY_IMAGE_LIMIT, videos: DAILY_VIDEO_LIMIT },
+    limits: { images: base.images, videos: base.videos },
     totals: { images: totalImages, videos: totalVideos },
     bonus: { images: bonusImages, videos: bonusVideos },
     used: { images: rec.images, videos: rec.videos },
@@ -1174,16 +1224,17 @@ app.post('/api/watch-ad-complete', requireAuth, (req, res) => {
 
 /**
  * GET /api/generate-image?prompt=...&width=...&height=...
- * (Authorization: Bearer <token>)
+ * (Authorization: Bearer <token> OPTIONAL — guests allowed, smaller per-IP daily quota)
  * Primary: Pollinations.ai (free, no key required)
  * Fallback: Hugging Face Inference router (needs HF_TOKEN)
  */
-app.get('/api/generate-image', requireAuth, async (req, res) => {
+app.get('/api/generate-image', optionalAuth, async (req, res) => {
   const prompt = (req.query.prompt || '').toString().slice(0, 500);
   if (!prompt) return res.status(400).json({ error: 'prompt required' });
+  const key = usageKeyFor(req); // account email, or guest key when signed out
 
   // Daily limit check (recorded only after the provider returns 200)
-  const gate = checkLimit(req.authEmail, 'image');
+  const gate = checkLimit(key, 'image');
   if (!gate.ok) return res.status(gate.status).json({ error: gate.message });
 
   const width = Math.min(parseInt(req.query.width) || 512, 1024);
@@ -1194,8 +1245,8 @@ app.get('/api/generate-image', requireAuth, async (req, res) => {
   try {
     const geminiImg = await tryGeminiImage(prompt);
     if (geminiImg && geminiImg.length > 5000) {
-      const left = recordUsage(req.authEmail, 'image');
-      recordCreation(req.authEmail, 'image', prompt, { width, height, seed, source: 'gemini-image' });
+      const left = recordUsage(key, 'image');
+      recordCreation(key, 'image', prompt, { width, height, seed, source: 'gemini-image' });
       res.setHeader('X-Images-Left', left.images);
       res.setHeader('X-Videos-Left', left.videos);
       res.setHeader('X-Images-Total', left.totalImages);
@@ -1217,11 +1268,11 @@ app.get('/api/generate-image', requireAuth, async (req, res) => {
   https.get(url, { timeout: 120000 }, (imgRes) => {
     if (imgRes.statusCode !== 200) {
       // Try Hugging Face fallback if token is configured
-      if (HF_TOKEN) return generateViaHF(prompt, res, req.authEmail);
+      if (HF_TOKEN) return generateViaHF(prompt, res, key);
       return res.status(502).json({ error: 'image provider returned ' + imgRes.statusCode });
     }
-    const left = recordUsage(req.authEmail, 'image');
-    recordCreation(req.authEmail, 'image', prompt, { width, height, seed });
+    const left = recordUsage(key, 'image');
+    recordCreation(key, 'image', prompt, { width, height, seed });
     res.setHeader('X-Images-Left', left.images);
     res.setHeader('X-Videos-Left', left.videos);
     res.setHeader('X-Images-Total', left.totalImages);
@@ -1230,7 +1281,7 @@ app.get('/api/generate-image', requireAuth, async (req, res) => {
     res.setHeader('Cache-Control', 'public, max-age=86400');
     imgRes.pipe(res);
   }).on('error', (e) => {
-    if (HF_TOKEN) return generateViaHF(prompt, res, req.authEmail);
+    if (HF_TOKEN) return generateViaHF(prompt, res, key);
     res.status(502).json({ error: 'image provider unreachable: ' + e.message });
   });
 });
@@ -1805,7 +1856,7 @@ function tryPollinationsVideo(prompt) {
 
 /**
  * GET /api/generate-video?prompt=...&duration=5&motion=zoomin&seed=...
- * (Authorization: Bearer <token>)
+ * (Authorization: Bearer <token> OPTIONAL — guests allowed, smaller per-IP daily quota)
  * duration: 3–8 seconds (default 5). motion: zoomin|zoomout|panleft|panright.
  * Streams back an MP4 (720x720, 25fps, h264).
  */
@@ -1878,9 +1929,10 @@ app.post('/api/lipsync', requireAuth, express.json({ limit: '10mb' }), async (re
   }
 });
 
-app.get('/api/generate-video', requireAuth, async (req, res) => {
+app.get('/api/generate-video', optionalAuth, async (req, res) => {
   const prompt = (req.query.prompt || '').toString().slice(0, 500);
   if (!prompt) return res.status(400).json({ error: 'prompt required' });
+  const key = usageKeyFor(req); // account email, or guest key when signed out
 
   // Safety net: never leave the client hanging. If the whole provider chain
   // takes longer than this, return a clean JSON error instead of a dropped
@@ -1897,7 +1949,7 @@ app.get('/api/generate-video', requireAuth, async (req, res) => {
   res.on('timeout', onTimeout);
 
   // Daily limit check (recorded only after a video is produced)
-  const gate = checkLimit(req.authEmail, 'video');
+  const gate = checkLimit(key, 'video');
   if (!gate.ok) return res.status(gate.status).json({ error: gate.message });
 
   const duration = Math.min(Math.max(parseInt(req.query.duration) || 5, 3), MAX_VIDEO_SEC);
@@ -1910,8 +1962,8 @@ app.get('/api/generate-video', requireAuth, async (req, res) => {
   try {
     const agnesVideo = await tryAgnesVideo(prompt);
     if (agnesVideo && agnesVideo.length > 10000) {
-      const left = recordUsage(req.authEmail, 'video');
-      recordCreation(req.authEmail, 'video', prompt, { duration, motion, seed, source: 'agnes-video-2.5-flash' });
+      const left = recordUsage(key, 'video');
+      recordCreation(key, 'video', prompt, { duration, motion, seed, source: 'agnes-video-2.5-flash' });
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader('X-Video-Source', 'agnes-video-2.5-flash');
       res.setHeader('X-Images-Left', left.images);
@@ -1926,8 +1978,8 @@ app.get('/api/generate-video', requireAuth, async (req, res) => {
   try {
     const novaiVideo = await tryNovAIVideo(prompt);
     if (novaiVideo && novaiVideo.length > 10000) {
-      const left = recordUsage(req.authEmail, 'video');
-      recordCreation(req.authEmail, 'video', prompt, { duration, motion, seed, source: 'novai-cogvideox-flash' });
+      const left = recordUsage(key, 'video');
+      recordCreation(key, 'video', prompt, { duration, motion, seed, source: 'novai-cogvideox-flash' });
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader('X-Video-Source', 'novai-cogvideox-flash');
       res.setHeader('X-Images-Left', left.images);
@@ -1942,8 +1994,8 @@ app.get('/api/generate-video', requireAuth, async (req, res) => {
   try {
     const sfVideo = await trySiliconFlowVideo(prompt);
     if (sfVideo && sfVideo.length > 10000) {
-      const left = recordUsage(req.authEmail, 'video');
-      recordCreation(req.authEmail, 'video', prompt, { duration, motion, seed, source: 'siliconflow-wan22' });
+      const left = recordUsage(key, 'video');
+      recordCreation(key, 'video', prompt, { duration, motion, seed, source: 'siliconflow-wan22' });
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader('X-Video-Source', 'siliconflow-wan22');
       res.setHeader('X-Images-Left', left.images);
@@ -1958,8 +2010,8 @@ app.get('/api/generate-video', requireAuth, async (req, res) => {
   try {
     const pollVideo = await tryPollinationsVideo(prompt);
     if (pollVideo && pollVideo.length > 10000) {
-      const left = recordUsage(req.authEmail, 'video');
-      recordCreation(req.authEmail, 'video', prompt, { duration, motion, seed, source: 'pollinations-video' });
+      const left = recordUsage(key, 'video');
+      recordCreation(key, 'video', prompt, { duration, motion, seed, source: 'pollinations-video' });
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader('X-Video-Source', 'pollinations-video');
       res.setHeader('X-Images-Left', left.images);
@@ -1974,8 +2026,8 @@ app.get('/api/generate-video', requireAuth, async (req, res) => {
   try {
     const hfVideo = await tryHFVideo(prompt);
     if (hfVideo && hfVideo.length > 10000) {
-      const left = recordUsage(req.authEmail, 'video');
-      recordCreation(req.authEmail, 'video', prompt, { duration, motion, seed, source: 'huggingface' });
+      const left = recordUsage(key, 'video');
+      recordCreation(key, 'video', prompt, { duration, motion, seed, source: 'huggingface' });
       res.setHeader('Content-Type', 'video/mp4');
       res.setHeader('X-Video-Source', 'huggingface');
       res.setHeader('X-Images-Left', left.images);
@@ -1996,8 +2048,8 @@ app.get('/api/generate-video', requireAuth, async (req, res) => {
     imgPath = await downloadToTemp(imgUrl);
     vidPath = tmpName('aas-vid', 'mp4');
     await runFfmpeg(imgPath, vidPath, motionFilter(motion, frames), frames);
-    const left = recordUsage(req.authEmail, 'video');
-    recordCreation(req.authEmail, 'video', prompt, { duration, motion, seed, source: 'animated-still' });
+    const left = recordUsage(key, 'video');
+    recordCreation(key, 'video', prompt, { duration, motion, seed, source: 'animated-still' });
     res.setHeader('Content-Type', 'video/mp4');
     res.setHeader('Content-Disposition', 'inline; filename="ayaz-ai-studio.mp4"');
     res.setHeader('X-Video-Source', 'animated-still');
@@ -2092,11 +2144,12 @@ async function runVideoJob(jobId, email, prompt, duration, motion, seed) {
   }
 }
 
-app.post('/api/video-jobs', requireAuth, express.json({ limit: '1mb' }), (req, res) => {
+app.post('/api/video-jobs', optionalAuth, express.json({ limit: '1mb' }), (req, res) => {
   const prompt = ((req.body && req.body.prompt) || '').toString().slice(0, 500);
   if (!prompt) return res.status(400).json({ error: 'prompt required' });
 
-  const gate = checkLimit(req.authEmail, 'video');
+  const key = usageKeyFor(req);
+  const gate = checkLimit(key, 'video');
   if (!gate.ok) return res.status(gate.status).json({ error: gate.message });
 
   const duration = Math.min(Math.max(parseInt(req.body.duration) || 5, 3), MAX_VIDEO_SEC);
@@ -2105,18 +2158,18 @@ app.post('/api/video-jobs', requireAuth, express.json({ limit: '1mb' }), (req, r
   const seed = parseInt(req.body.seed) || Math.floor(Math.random() * 999999);
 
   const jobId = newJobId();
-  videoJobs[jobId] = { status: 'pending', createdAt: Date.now(), email: req.authEmail };
+  videoJobs[jobId] = { status: 'pending', createdAt: Date.now(), email: key };
 
   // Start generation in background (don't await)
-  runVideoJob(jobId, req.authEmail, prompt, duration, motion, seed);
+  runVideoJob(jobId, key, prompt, duration, motion, seed);
 
   res.status(202).json({ jobId, status: 'pending' });
 });
 
-app.get('/api/video-jobs/:id', requireAuth, (req, res) => {
+app.get('/api/video-jobs/:id', optionalAuth, (req, res) => {
   const job = videoJobs[req.params.id];
   if (!job) return res.status(404).json({ error: 'job not found' });
-  if (job.email !== req.authEmail) return res.status(403).json({ error: 'not your job' });
+  if (job.email !== usageKeyFor(req)) return res.status(403).json({ error: 'not your job' });
 
   if (job.status === 'done') {
     return res.json({
@@ -2132,9 +2185,9 @@ app.get('/api/video-jobs/:id', requireAuth, (req, res) => {
   res.json({ status: job.status });
 });
 
-app.get('/api/video-jobs/:id/video', requireAuth, (req, res) => {
+app.get('/api/video-jobs/:id/video', optionalAuth, (req, res) => {
   const job = videoJobs[req.params.id];
-  if (!job || job.email !== req.authEmail) return res.status(404).json({ error: 'not found' });
+  if (!job || job.email !== usageKeyFor(req)) return res.status(404).json({ error: 'not found' });
   if (job.status !== 'done' || !job.videoPath) return res.status(404).json({ error: 'video not ready' });
   res.setHeader('Content-Type', 'video/mp4');
   res.setHeader('X-Video-Source', job.source || 'ai-video');
