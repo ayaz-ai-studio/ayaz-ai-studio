@@ -13,6 +13,9 @@ const PORT = process.env.PORT || 3000;
 
 // Optional: Hugging Face token for higher-quality SDXL (free token at huggingface.co/settings/tokens)
 const HF_TOKEN = process.env.HF_TOKEN || '';
+// Cloudflare Workers AI (free daily quota) — account id + API token from dash.cloudflare.com
+const CF_ACCOUNT_ID = process.env.CF_ACCOUNT_ID || '';
+const CF_API_TOKEN = process.env.CF_API_TOKEN || '';
 // SiliconFlow API keys (comma-separated) for real AI video via Wan 2.2.
 // Multiple keys rotate automatically; exhausted keys are skipped.
 const SILICONFLOW_KEYS = (process.env.SILICONFLOW_KEYS || '').split(',').map(k => k.trim()).filter(Boolean);
@@ -1228,6 +1231,70 @@ app.post('/api/watch-ad-complete', requireAuth, (req, res) => {
  * Primary: Pollinations.ai (free, no key required)
  * Fallback: Hugging Face Inference router (needs HF_TOKEN)
  */
+/* ---------- Cloudflare Workers AI image (free daily quota) ---------- */
+let lastCfImageError = '';
+async function tryCloudflareImage(prompt) {
+  if (!CF_ACCOUNT_ID || !CF_API_TOKEN) return null;
+  lastCfImageError = '';
+  const models = [
+    '@cf/black-forest-labs/flux-1-schnell',
+    '@cf/stabilityai/stable-diffusion-xl-base-1.0',
+  ];
+  for (const model of models) {
+    const buf = await cfRunModel(model, prompt).catch(() => null);
+    if (buf && buf.length > 5000) return buf;
+  }
+  return null;
+}
+
+function cfRunModel(model, prompt) {
+  return new Promise((resolve) => {
+    const isFlux = model.includes('flux');
+    const body = JSON.stringify(isFlux ? { prompt, steps: 4 } : { prompt });
+    const req = https.request({
+      hostname: 'api.cloudflare.com',
+      path: '/client/v4/accounts/' + CF_ACCOUNT_ID + '/ai/run/' + model,
+      method: 'POST',
+      headers: {
+        'Authorization': 'Bearer ' + CF_API_TOKEN,
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+      },
+      timeout: 90000,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        const ct = res.headers['content-type'] || '';
+        if (res.statusCode !== 200) {
+          lastCfImageError = model.split('/').pop() + ' HTTP ' + res.statusCode + ': ' + buf.toString('utf8').slice(0, 130);
+          return resolve(null);
+        }
+        try {
+          if (ct.includes('json')) {
+            const parsed = JSON.parse(buf.toString('utf8'));
+            const b64 = parsed.result && parsed.result.image;
+            if (b64) { lastCfImageError = ''; return resolve(Buffer.from(b64, 'base64')); }
+            lastCfImageError = model.split('/').pop() + ' no-image-json';
+            return resolve(null);
+          }
+          lastCfImageError = '';
+          return resolve(buf); // binary image (e.g. SDXL PNG)
+        } catch (e) {
+          lastCfImageError = model.split('/').pop() + ' parse-error';
+          return resolve(null);
+        }
+      });
+      res.on('error', () => resolve(null));
+    });
+    req.on('timeout', () => { req.destroy(); lastCfImageError = 'cf timeout'; resolve(null); });
+    req.on('error', (e) => { lastCfImageError = 'cf network: ' + e.message; resolve(null); });
+    req.write(body);
+    req.end();
+  });
+}
+
 app.get('/api/generate-image', optionalAuth, async (req, res) => {
   const prompt = (req.query.prompt || '').toString().slice(0, 500);
   if (!prompt) return res.status(400).json({ error: 'prompt required' });
@@ -1240,6 +1307,24 @@ app.get('/api/generate-image', optionalAuth, async (req, res) => {
   const width = Math.min(parseInt(req.query.width) || 512, 1024);
   const height = Math.min(parseInt(req.query.height) || 512, 1024);
   const seed = parseInt(req.query.seed) || Math.floor(Math.random() * 999999);
+
+  // PRIORITY 0: Cloudflare Workers AI (free daily quota, reliable infra)
+  try {
+    const cfImg = await tryCloudflareImage(prompt);
+    if (cfImg && cfImg.length > 5000) {
+      const left = recordUsage(key, 'image');
+      recordCreation(key, 'image', prompt, { width, height, seed, source: 'cloudflare-ai' });
+      res.setHeader('X-Images-Left', left.images);
+      res.setHeader('X-Videos-Left', left.videos);
+      res.setHeader('X-Images-Total', left.totalImages);
+      res.setHeader('X-Videos-Total', left.totalVideos);
+      res.setHeader('X-Image-Source', 'cloudflare-ai');
+      const isPng = cfImg[0] === 0x89 && cfImg[1] === 0x50;
+      res.setHeader('Content-Type', isPng ? 'image/png' : 'image/jpeg');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.send(cfImg);
+    }
+  } catch (e) { /* fall through to Gemini */ }
 
   // PRIORITY 1: Google Gemini image generation (user's paid Pro key)
   try {
@@ -1407,6 +1492,7 @@ async function generateViaHF(prompt, res, email) {
     }
   }
   if (lastGeminiImageError) details.unshift('gemini: ' + lastGeminiImageError);
+  if (lastCfImageError) details.unshift('cf: ' + lastCfImageError);
   return res.status(502).json({
     error: 'Image provider is busy right now — please try again in a moment.',
     detail: details.join(' | ').slice(0, 700),
@@ -1450,6 +1536,7 @@ function hfInferOnce(model, prompt) {
 app.get('/api/health', (req, res) => res.json({
   ok: true,
   hfFallback: !!HF_TOKEN,
+  cfAI: !!(CF_ACCOUNT_ID && CF_API_TOKEN),
   video: true,
   chat: true,
   studyMode: true,
