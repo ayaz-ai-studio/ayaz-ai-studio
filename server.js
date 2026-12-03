@@ -1259,14 +1259,17 @@ app.get('/api/generate-image', optionalAuth, async (req, res) => {
   } catch (e) { /* fall through to Pollinations */ }
 
   // PRIORITY 2: Pollinations.ai (free, no key required).
-  // Its free tier intermittently returns 402/503 — retry with fresh seeds,
-  // a later attempt usually succeeds.
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const trySeed = seed + attempt;
+  // Its free tier intermittently returns 402/503 in windows — retry several
+  // times with fresh seeds and alternating models so a single user request
+  // almost always lands an image.
+  const pollModels = ['flux', 'turbo'];
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const trySeed = seed + attempt * 7919 + Math.floor(Math.random() * 500);
+    const tryModel = pollModels[attempt % pollModels.length];
     const url =
       `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}` +
-      `?width=${width}&height=${height}&seed=${trySeed}&nologo=true&model=flux`;
-    const got = await fetchImageBuffer(url, 120000).catch(() => null);
+      `?width=${width}&height=${height}&seed=${trySeed}&nologo=true&model=${tryModel}`;
+    const got = await fetchImageBuffer(url, 45000).catch(() => null);
     if (got && got.status === 200 && got.body && got.body.length > 5000) {
       const left = recordUsage(key, 'image');
       recordCreation(key, 'image', prompt, { width, height, seed: trySeed });
@@ -1278,7 +1281,7 @@ app.get('/api/generate-image', optionalAuth, async (req, res) => {
       res.setHeader('Cache-Control', 'public, max-age=86400');
       return res.send(got.body);
     }
-    if (attempt < 2) await new Promise((r) => setTimeout(r, 1500));
+    if (attempt < 5) await new Promise((r) => setTimeout(r, 1200));
   }
 
   // Try Hugging Face fallback if token is configured
