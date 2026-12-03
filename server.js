@@ -1371,25 +1371,35 @@ async function generateViaHF(prompt, res, email) {
     'black-forest-labs/FLUX.1-schnell',
     'black-forest-labs/FLUX.1-dev',
   ];
-  let lastDetail = '';
-  for (const model of models) {
-    const got = await hfInferOnce(model, prompt).catch(() => null);
-    if (got && got.status === 200 && got.body && got.body.length > 5000) {
-      const left = recordUsage(email, 'image');
-      recordCreation(email, 'image', prompt, { source: 'hf-' + model });
-      res.setHeader('X-Images-Left', left.images);
-      res.setHeader('X-Videos-Left', left.videos);
-      res.setHeader('X-Images-Total', left.totalImages);
-      res.setHeader('X-Videos-Total', left.totalVideos);
-      res.setHeader('Content-Type', got.contentType || 'image/jpeg');
-      res.setHeader('Cache-Control', 'public, max-age=86400');
-      return res.send(got.body);
+  const details = [];
+  for (let mi = 0; mi < models.length; mi++) {
+    const model = models[mi];
+    // The primary model can answer 503 while it loads — wait and retry it.
+    const maxTries = mi === 0 ? 3 : 1;
+    for (let t = 0; t < maxTries; t++) {
+      const got = await hfInferOnce(model, prompt).catch(() => null);
+      if (got && got.status === 200 && got.body && got.body.length > 5000) {
+        const left = recordUsage(email, 'image');
+        recordCreation(email, 'image', prompt, { source: 'hf-' + model });
+        res.setHeader('X-Images-Left', left.images);
+        res.setHeader('X-Videos-Left', left.videos);
+        res.setHeader('X-Images-Total', left.totalImages);
+        res.setHeader('X-Videos-Total', left.totalVideos);
+        res.setHeader('Content-Type', got.contentType || 'image/jpeg');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        return res.send(got.body);
+      }
+      if (got && got.detail) details.push(model.split('/').pop() + ': ' + got.detail.slice(0, 90));
+      if (got && got.status === 503 && t < maxTries - 1) {
+        await new Promise((r) => setTimeout(r, 20000));
+        continue;
+      }
+      break;
     }
-    if (got && got.detail) lastDetail = got.detail;
   }
   return res.status(502).json({
     error: 'Image provider is busy right now — please try again in a moment.',
-    detail: lastDetail.slice(0, 200),
+    detail: details.join(' | ').slice(0, 280),
   });
 }
 
