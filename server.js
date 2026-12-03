@@ -1318,8 +1318,6 @@ async function tryGeminiImage(prompt) {
   lastGeminiImageError = '';
   const models = [
     'gemini-2.5-flash-image',
-    'gemini-2.0-flash-preview-image-generation',
-    'gemini-2.0-flash-exp-image-generation',
   ];
   for (const model of models) {
     const buf = await tryGeminiModel(model, prompt);
@@ -1378,8 +1376,6 @@ function tryGeminiModel(model, prompt) {
 async function generateViaHF(prompt, res, email) {
   const models = [
     'stabilityai/stable-diffusion-3-medium-diffusers',
-    'black-forest-labs/FLUX.1-schnell',
-    'black-forest-labs/FLUX.1-dev',
   ];
   const details = [];
   for (let mi = 0; mi < models.length; mi++) {
