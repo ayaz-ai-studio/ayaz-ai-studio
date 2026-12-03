@@ -1309,18 +1309,33 @@ function fetchImageBuffer(url, timeoutMs, redirectsLeft = 3) {
   });
 }
 
-/** Generate image via Google Gemini (gemini-2.0-flash-exp-image-generation).
- *  Uses the existing GEMINI_API_KEY. Returns Buffer or null. */
-function tryGeminiImage(prompt) {
+/** Generate image via Google Gemini. Uses the existing GEMINI_API_KEY.
+ *  Tries current image models in order — the old experimental model name
+ *  was retired by Google, which made this path fail silently.
+ *  Returns Buffer or null. */
+async function tryGeminiImage(prompt) {
+  if (!GEMINI_API_KEY) return null;
+  const models = [
+    'gemini-2.5-flash-image',
+    'gemini-2.0-flash-preview-image-generation',
+    'gemini-2.0-flash-exp-image-generation',
+  ];
+  for (const model of models) {
+    const buf = await tryGeminiModel(model, prompt);
+    if (buf && buf.length > 5000) return buf;
+  }
+  return null;
+}
+
+function tryGeminiModel(model, prompt) {
   return new Promise((resolve) => {
-    if (!GEMINI_API_KEY) return resolve(null);
     const body = JSON.stringify({
       contents: [{ parts: [{ text: 'Generate a photorealistic image: ' + prompt }] }],
-      generationConfig: { responseModalities: ['IMAGE'] },
+      generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
     });
     const req = https.request({
       hostname: 'generativelanguage.googleapis.com',
-      path: '/v1beta/models/gemini-2.0-flash-exp-image-generation:generateContent?key=' + encodeURIComponent(GEMINI_API_KEY),
+      path: '/v1beta/models/' + model + ':generateContent?key=' + encodeURIComponent(GEMINI_API_KEY),
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
       timeout: 60000,
