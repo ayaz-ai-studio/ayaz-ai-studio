@@ -1362,38 +1362,69 @@ function tryGeminiModel(model, prompt) {
   });
 }
 
-/** Fallback: Hugging Face Inference router (SDXL). Needs HF_TOKEN env var. */
-function generateViaHF(prompt, res, email) {
-  const body = JSON.stringify({ inputs: prompt });
-  const req = https.request({
-    hostname: 'router.huggingface.co',
-    path: '/hf-inference/models/stabilityai/stable-diffusion-xl-base-1.0',
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${HF_TOKEN}`,
-      'Content-Type': 'application/json',
-      'Content-Length': Buffer.byteLength(body),
-    },
-    timeout: 120000,
-  }, (hfRes) => {
-    if (hfRes.statusCode !== 200) {
-      let data = '';
-      hfRes.on('data', (c) => (data += c));
-      hfRes.on('end', () => res.status(502).json({ error: 'HF error ' + hfRes.statusCode, detail: data.slice(0, 300) }));
-      return;
+/** Fallback: Hugging Face Inference router. Needs HF_TOKEN env var.
+ *  Tries current models in order — SDXL base was deprecated by the
+ *  hf-inference provider (HTTP 410), FLUX.1-schnell is the live default. */
+async function generateViaHF(prompt, res, email) {
+  const models = [
+    'stabilityai/stable-diffusion-3-medium-diffusers',
+    'black-forest-labs/FLUX.1-schnell',
+    'black-forest-labs/FLUX.1-dev',
+  ];
+  let lastDetail = '';
+  for (const model of models) {
+    const got = await hfInferOnce(model, prompt).catch(() => null);
+    if (got && got.status === 200 && got.body && got.body.length > 5000) {
+      const left = recordUsage(email, 'image');
+      recordCreation(email, 'image', prompt, { source: 'hf-' + model });
+      res.setHeader('X-Images-Left', left.images);
+      res.setHeader('X-Videos-Left', left.videos);
+      res.setHeader('X-Images-Total', left.totalImages);
+      res.setHeader('X-Videos-Total', left.totalVideos);
+      res.setHeader('Content-Type', got.contentType || 'image/jpeg');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.send(got.body);
     }
-    const left = recordUsage(email, 'image');
-    res.setHeader('X-Images-Left', left.images);
-    res.setHeader('X-Videos-Left', left.videos);
-    res.setHeader('X-Images-Total', left.totalImages);
-    res.setHeader('X-Videos-Total', left.totalVideos);
-    res.setHeader('Content-Type', hfRes.headers['content-type'] || 'image/jpeg');
-    hfRes.pipe(res);
+    if (got && got.detail) lastDetail = got.detail;
+  }
+  return res.status(502).json({
+    error: 'Image provider is busy right now — please try again in a moment.',
+    detail: lastDetail.slice(0, 200),
   });
-  req.on('error', (e) => res.status(502).json({ error: 'HF unreachable: ' + e.message }));
-  req.on('timeout', () => { req.destroy(); res.status(504).json({ error: 'HF timeout' }); });
-  req.write(body);
-  req.end();
+}
+
+function hfInferOnce(model, prompt) {
+  return new Promise((resolve) => {
+    const body = JSON.stringify({ inputs: prompt });
+    const req = https.request({
+      hostname: 'router.huggingface.co',
+      path: '/hf-inference/models/' + model,
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${HF_TOKEN}`,
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+      },
+      timeout: 120000,
+    }, (hfRes) => {
+      const chunks = [];
+      hfRes.on('data', (c) => chunks.push(c));
+      hfRes.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        resolve({
+          status: hfRes.statusCode,
+          body: buf,
+          contentType: hfRes.headers['content-type'],
+          detail: hfRes.statusCode !== 200 ? buf.toString('utf8').slice(0, 300) : '',
+        });
+      });
+      hfRes.on('error', () => resolve(null));
+    });
+    req.on('error', () => resolve(null));
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.write(body);
+    req.end();
+  });
 }
 
 app.get('/api/health', (req, res) => res.json({
