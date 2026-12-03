@@ -1315,6 +1315,7 @@ function fetchImageBuffer(url, timeoutMs, redirectsLeft = 3) {
  *  Returns Buffer or null. */
 async function tryGeminiImage(prompt) {
   if (!GEMINI_API_KEY) return null;
+  lastGeminiImageError = '';
   const models = [
     'gemini-2.5-flash-image',
     'gemini-2.0-flash-preview-image-generation',
@@ -1347,7 +1348,7 @@ function tryGeminiModel(model, prompt) {
         try {
           const parsed = JSON.parse(data);
           if (parsed.error) {
-            lastGeminiImageError = model + ' HTTP ' + res.statusCode + ': ' + String(parsed.error.message || '').slice(0, 140);
+            lastGeminiImageError += (lastGeminiImageError ? ' | ' : '') + model + ' HTTP ' + res.statusCode + ': ' + String(parsed.error.message || '').slice(0, 140);
             return resolve(null);
           }
           const parts = parsed.candidates?.[0]?.content?.parts || [];
@@ -1357,15 +1358,15 @@ function tryGeminiModel(model, prompt) {
               return resolve(Buffer.from(p.inlineData.data, 'base64'));
             }
           }
-          lastGeminiImageError = model + ' no-image: ' + data.slice(0, 140);
+          lastGeminiImageError += (lastGeminiImageError ? ' | ' : '') + model + ' no-image: ' + data.slice(0, 140);
         } catch (e) {
-          lastGeminiImageError = model + ' unparseable: ' + data.slice(0, 100);
+          lastGeminiImageError += (lastGeminiImageError ? ' | ' : '') + model + ' unparseable: ' + data.slice(0, 100);
         }
         resolve(null);
       });
     });
-    req.on('timeout', () => { req.destroy(); lastGeminiImageError = model + ' timeout'; resolve(null); });
-    req.on('error', (e) => { lastGeminiImageError = model + ' network: ' + e.message; resolve(null); });
+    req.on('timeout', () => { req.destroy(); lastGeminiImageError += (lastGeminiImageError ? ' | ' : '') + model + ' timeout'; resolve(null); });
+    req.on('error', (e) => { lastGeminiImageError += (lastGeminiImageError ? ' | ' : '') + model + ' network: ' + e.message; resolve(null); });
     req.write(body);
     req.end();
   });
@@ -1409,7 +1410,7 @@ async function generateViaHF(prompt, res, email) {
   if (lastGeminiImageError) details.unshift('gemini: ' + lastGeminiImageError);
   return res.status(502).json({
     error: 'Image provider is busy right now — please try again in a moment.',
-    detail: details.join(' | ').slice(0, 380),
+    detail: details.join(' | ').slice(0, 700),
   });
 }
 
