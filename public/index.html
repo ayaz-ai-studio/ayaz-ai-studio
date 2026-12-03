@@ -5225,10 +5225,22 @@ async function generate(){
   document.getElementById('result').style.display = 'none';
   document.getElementById('status').textContent = 'Creating your image... (10-30 seconds)';
   try{
-    const url = `/api/generate-image?prompt=${encodeURIComponent(prompt)}&width=${w}&height=${h}&seed=${Math.floor(Math.random()*999999)}`;
-    const r = await fetch(url, { headers: authHeaders() });
-    if(!r.ok){ const e = await r.json().catch(()=>({})); throw new Error(e.error || ('HTTP '+r.status)); }
-    const blob = await r.blob();
+    /* Auto-retry: the free image provider is busy in windows — retry a few
+       times behind the spinner so a transient 502 never reaches the user. */
+    let blob = null, lastErr = null, r = null;
+    for(let attempt = 1; attempt <= 3 && !blob; attempt++){
+      if(attempt > 1){
+        document.getElementById('status').textContent = 'Provider was busy — trying again... (attempt ' + attempt + ' of 3)';
+        await new Promise(rs => setTimeout(rs, 2500));
+      }
+      const url = `/api/generate-image?prompt=${encodeURIComponent(prompt)}&width=${w}&height=${h}&seed=${Math.floor(Math.random()*999999)}`;
+      r = await fetch(url, { headers: authHeaders() });
+      if(r.ok){ blob = await r.blob(); break; }
+      const e = await r.json().catch(()=>({}));
+      lastErr = new Error(e.error || ('HTTP '+r.status));
+      if(r.status !== 502 && !/busy/i.test(lastErr.message)) throw lastErr;
+    }
+    if(!blob) throw lastErr || new Error('Image generation failed');
     updateCreditsFromHeaders(r);
     const objUrl = URL.createObjectURL(blob);
     lastGen = { kind: 'image', prompt: raw, blobUrl: objUrl };
@@ -5268,7 +5280,8 @@ async function generateVideo(){
       body: JSON.stringify({ prompt, duration, motion, seed: Math.floor(Math.random()*999999) })
     });
     if(!submitRes.ok){ const e = await submitRes.json().catch(()=>({})); throw new Error(e.error || ('HTTP '+submitRes.status)); }
-    const { jobId } = await submitRes.json();
+    let jobId = (await submitRes.json()).jobId;
+    let videoResubmits = 0;
 
     // Poll for completion (every 3 seconds, up to 10 minutes)
     let videoUrl = null;
@@ -5286,7 +5299,22 @@ async function generateVideo(){
         refreshCredits();
         break;
       }
-      if(job.status === 'failed') throw new Error(job.error || 'Video generation failed');
+      if(job.status === 'failed'){
+        if(videoResubmits < 1){
+          videoResubmits++;
+          document.getElementById('status').textContent = 'That attempt did not work — starting a fresh one...';
+          const reRes = await fetch('/api/video-jobs', {
+            method: 'POST',
+            headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt, duration, motion, seed: Math.floor(Math.random()*999999) })
+          });
+          if(!reRes.ok) throw new Error(job.error || 'Video generation failed');
+          jobId = (await reRes.json()).jobId;
+          i = -1;
+          continue;
+        }
+        throw new Error(job.error || 'Video generation failed');
+      }
       // else: pending/processing, keep polling
     }
     if(!videoUrl) throw new Error('Video took too long. Please try again.');
