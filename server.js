@@ -1258,33 +1258,56 @@ app.get('/api/generate-image', optionalAuth, async (req, res) => {
     }
   } catch (e) { /* fall through to Pollinations */ }
 
-  // PRIORITY 2: Pollinations.ai (free, no key required)
-
-  const url =
-    `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}` +
-    `?width=${width}&height=${height}&seed=${seed}&nologo=true&model=flux`;
-
-  // Stream the image straight through to the client
-  https.get(url, { timeout: 120000 }, (imgRes) => {
-    if (imgRes.statusCode !== 200) {
-      // Try Hugging Face fallback if token is configured
-      if (HF_TOKEN) return generateViaHF(prompt, res, key);
-      return res.status(502).json({ error: 'image provider returned ' + imgRes.statusCode });
+  // PRIORITY 2: Pollinations.ai (free, no key required).
+  // Its free tier intermittently returns 402/503 — retry with fresh seeds,
+  // a later attempt usually succeeds.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const trySeed = seed + attempt;
+    const url =
+      `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}` +
+      `?width=${width}&height=${height}&seed=${trySeed}&nologo=true&model=flux`;
+    const got = await fetchImageBuffer(url, 120000).catch(() => null);
+    if (got && got.status === 200 && got.body && got.body.length > 5000) {
+      const left = recordUsage(key, 'image');
+      recordCreation(key, 'image', prompt, { width, height, seed: trySeed });
+      res.setHeader('X-Images-Left', left.images);
+      res.setHeader('X-Videos-Left', left.videos);
+      res.setHeader('X-Images-Total', left.totalImages);
+      res.setHeader('X-Videos-Total', left.totalVideos);
+      res.setHeader('Content-Type', got.contentType || 'image/jpeg');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.send(got.body);
     }
-    const left = recordUsage(key, 'image');
-    recordCreation(key, 'image', prompt, { width, height, seed });
-    res.setHeader('X-Images-Left', left.images);
-    res.setHeader('X-Videos-Left', left.videos);
-    res.setHeader('X-Images-Total', left.totalImages);
-    res.setHeader('X-Videos-Total', left.totalVideos);
-    res.setHeader('Content-Type', imgRes.headers['content-type'] || 'image/jpeg');
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    imgRes.pipe(res);
-  }).on('error', (e) => {
-    if (HF_TOKEN) return generateViaHF(prompt, res, key);
-    res.status(502).json({ error: 'image provider unreachable: ' + e.message });
-  });
+    if (attempt < 2) await new Promise((r) => setTimeout(r, 1500));
+  }
+
+  // Try Hugging Face fallback if token is configured
+  if (HF_TOKEN) return generateViaHF(prompt, res, key);
+  return res.status(502).json({ error: 'Image provider is busy right now — please try again in a moment.' });
 });
+
+/** Fetch a URL into a Buffer, following up to 3 redirects.
+ *  Resolves { status, body, contentType } or null on network error. */
+function fetchImageBuffer(url, timeoutMs, redirectsLeft = 3) {
+  return new Promise((resolve) => {
+    const req = https.get(url, { timeout: timeoutMs }, (imgRes) => {
+      if (imgRes.statusCode >= 300 && imgRes.statusCode < 400 && imgRes.headers.location && redirectsLeft > 0) {
+        imgRes.resume();
+        return resolve(fetchImageBuffer(imgRes.headers.location, timeoutMs, redirectsLeft - 1));
+      }
+      const chunks = [];
+      imgRes.on('data', (c) => chunks.push(c));
+      imgRes.on('end', () => resolve({
+        status: imgRes.statusCode,
+        body: Buffer.concat(chunks),
+        contentType: imgRes.headers['content-type'],
+      }));
+      imgRes.on('error', () => resolve(null));
+    });
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.on('error', () => resolve(null));
+  });
+}
 
 /** Generate image via Google Gemini (gemini-2.0-flash-exp-image-generation).
  *  Uses the existing GEMINI_API_KEY. Returns Buffer or null. */
