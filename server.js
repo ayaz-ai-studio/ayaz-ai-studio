@@ -1967,16 +1967,19 @@ function tryAgnesVideo(prompt) {
     };
 
     const poll = async (videoId, attempts) => {
-      if (attempts > 40) { vdiag('agnes: poll timeout'); return resolve(null); }
+      if (attempts > 80) { vdiag('agnes: poll timeout'); return resolve(null); }
       const r = await getJson('/agnesapi?video_id=' + encodeURIComponent(videoId) + '&model_name=' + MODEL);
       const p = r.parsed || {};
       const status = (p.status || p.data?.status || '').toString().toLowerCase();
       const url = findUrl(p);
+      if (attempts === 0 || attempts === 20 || attempts === 40 || attempts === 79) {
+        vdiag('agnes poll#' + attempts + ': HTTP ' + r.status + ' ' + (r.data || '').slice(0, 150));
+      }
       if (url && (status === 'completed' || status === 'succeeded' || status === 'success' || status === '')) {
         return downloadVideoUrl(url, resolve);
       }
       if (status === 'failed' || status === 'error') { vdiag('agnes: task failed ' + JSON.stringify(p).slice(0, 120)); return resolve(null); }
-      setTimeout(() => poll(videoId, attempts + 1), 5000);
+      setTimeout(() => poll(videoId, attempts + 1), 6000);
     };
 
     (async () => {
