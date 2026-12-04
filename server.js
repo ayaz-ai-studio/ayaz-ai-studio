@@ -1909,107 +1909,120 @@ function trySiliconFlowVideo(prompt) {
  */
 function tryAgnesVideo(prompt) {
   return new Promise((resolve) => {
-    if (!AGNES_API_KEY) return resolve(null);
+    const key = process.env.AGNES_API_KEY;
+    if (!key) return resolve(null);
     const MODEL = 'agnes-video-2.5-flash';
-    const auth = { 'Authorization': `Bearer ${AGNES_API_KEY}`, 'Content-Type': 'application/json' };
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
 
     const postJson = (path, payload) => new Promise((res2) => {
       const body = JSON.stringify(payload);
-      const req = https.request({
-        hostname: 'apihub.agnes-ai.com', path, method: 'POST',
-        headers: { ...auth, 'Content-Length': Buffer.byteLength(body) },
-        timeout: 30000,
-      }, (r) => {
-        let data = '';
-        r.on('data', (c) => data += c);
-        r.on('end', () => {
-          let parsed = null;
-          try { parsed = JSON.parse(data); } catch (e) {}
-          res2({ status: r.statusCode, data, parsed });
-        });
+      const req = https.request('https://apihub.agnes-ai.com' + path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key, 'Content-Length': Buffer.byteLength(body) },
+        timeout: 45000
+      }, (resp) => {
+        let d = '';
+        resp.on('data', (c) => (d += c));
+        resp.on('end', () => { let p = null; try { p = JSON.parse(d); } catch (e) {} res2({ status: resp.statusCode, data: d, parsed: p }); });
       });
+      req.on('error', () => res2({ status: 0, data: '', parsed: null }));
       req.on('timeout', () => { req.destroy(); res2({ status: 0, data: 'timeout', parsed: null }); });
-      req.on('error', () => res2({ status: 0, data: 'network', parsed: null }));
-      req.write(body);
+      req.write(body); req.end();
+    });
+    const getJson = (path) => new Promise((res2) => {
+      const req = https.request('https://apihub.agnes-ai.com' + path, {
+        method: 'GET',
+        headers: { 'Authorization': 'Bearer ' + key },
+        timeout: 30000
+      }, (resp) => {
+        let d = '';
+        resp.on('data', (c) => (d += c));
+        resp.on('end', () => { let p = null; try { p = JSON.parse(d); } catch (e) {} res2({ status: resp.statusCode, data: d, parsed: p }); });
+      });
+      req.on('error', () => res2({ status: 0, data: '', parsed: null }));
+      req.on('timeout', () => { req.destroy(); res2({ status: 0, data: 'timeout', parsed: null }); });
       req.end();
     });
-
-    const getJson = (path) => new Promise((res2) => {
-      https.get({
-        hostname: 'apihub.agnes-ai.com', path,
-        headers: { 'Authorization': `Bearer ${AGNES_API_KEY}` },
-        timeout: 20000,
-      }, (r) => {
-        let data = '';
-        r.on('data', (c) => data += c);
-        r.on('end', () => {
-          let parsed = null;
-          try { parsed = JSON.parse(data); } catch (e) {}
-          res2({ status: r.statusCode, data, parsed });
-        });
-      }).on('timeout', function () { this.destroy(); res2({ status: 0, data: 'timeout', parsed: null }); })
-        .on('error', () => res2({ status: 0, data: 'network', parsed: null }));
-    });
-
     const findUrl = (o) => {
       if (!o || typeof o !== 'object') return null;
-      const cands = [o.url, o.video_url, o.output_url, o.download_url,
-        o.data?.url, o.data?.video_url, o.data?.[0]?.url,
-        o.result?.url, o.result?.video_url, o.output?.url];
-      for (const u of cands) if (typeof u === 'string' && /^https?:\/\//.test(u)) return u;
+      for (const k of ['url', 'video_url', 'download_url', 'output_url', 'file_url']) {
+        if (typeof o[k] === 'string' && o[k].startsWith('http')) return o[k];
+      }
+      for (const k of ['data', 'output', 'result', 'video']) {
+        const u = findUrl(o[k]); if (u) return u;
+      }
+      if (Array.isArray(o)) { for (const it of o) { const u = findUrl(it); if (u) return u; } }
       return null;
     };
     const findId = (o) => {
       if (!o || typeof o !== 'object') return null;
-      const cands = [o.video_id, o.task_id, o.id, o.data?.video_id, o.data?.task_id, o.data?.id, o.data?.[0]?.id];
-      for (const v of cands) if (typeof v === 'string' && v.length > 3) return v;
+      for (const k of ['id', 'task_id', 'video_id', 'job_id']) {
+        if (typeof o[k] === 'string' && o[k]) return o[k];
+      }
+      if (o.data) return findId(o.data);
       return null;
+    };
+    const downloadVideoUrl = (url) => {
+      https.get(url, { timeout: 90000 }, (resp) => {
+        if (resp.statusCode >= 300 && resp.statusCode < 400 && resp.headers.location) return downloadVideoUrl(resp.headers.location);
+        const chunks = [];
+        resp.on('data', (c) => chunks.push(c));
+        resp.on('end', () => { const b = Buffer.concat(chunks); done(b.length > 50000 ? b : null); });
+        resp.on('error', () => done(null));
+      }).on('error', () => done(null));
     };
 
     const poll = async (videoId, attempts) => {
-      if (attempts > 80) { vdiag('agnes: poll timeout'); return resolve(null); }
+      if (settled) return;
+      if (attempts > 80) { vdiag('agnes: poll timeout'); return done(null); }
       const r = await getJson('/agnesapi?video_id=' + encodeURIComponent(videoId) + '&model_name=' + MODEL);
       const p = r.parsed || {};
+      // A poll error (e.g. content_policy_violation) means the task is
+      // dead — fail fast instead of polling a corpse for 8 minutes.
+      if (r.status >= 400 || p.error) {
+        vdiag('agnes poll error: HTTP ' + r.status + ' ' + (r.data || '').slice(0, 130));
+        return 'failed';
+      }
       const status = (p.status || p.data?.status || '').toString().toLowerCase();
       const url = findUrl(p);
-      if (attempts === 0 || attempts === 20 || attempts === 40 || attempts === 79) {
-        vdiag('agnes poll#' + attempts + ': HTTP ' + r.status + ' ' + (r.data || '').slice(0, 150));
-      }
       if (url && (status === 'completed' || status === 'succeeded' || status === 'success' || status === '')) {
-        return downloadVideoUrl(url, resolve);
+        downloadVideoUrl(url); return 'done';
       }
-      if (status === 'failed' || status === 'error') { vdiag('agnes: task failed ' + JSON.stringify(p).slice(0, 120)); return resolve(null); }
-      setTimeout(() => poll(videoId, attempts + 1), 6000);
+      if (status === 'failed' || status === 'error') { vdiag('agnes: task failed ' + JSON.stringify(p).slice(0, 120)); return 'failed'; }
+      await new Promise((w) => setTimeout(w, 6000));
+      return poll(videoId, attempts + 1);
     };
 
-    (async () => {
+    const attempt = async (n) => {
+      if (settled) return;
       const payload = { model: MODEL, prompt: prompt.slice(0, 500), mode: 'text', seconds: '5' };
       const paths = ['/v1/video/generations', '/v1/videos'];
       // Agnes free tier runs a shared queue: "video_queue_full" (503) is
-      // common at busy times. Retry the create for ~5 minutes before
-      // giving up — the async job system makes the wait invisible.
-      for (let attempt = 0; attempt < 7; attempt++) {
-        let handled = false;
+      // common at busy times — retry the create for ~5 minutes.
+      let videoId = null;
+      for (let a = 0; a < 7 && !videoId && !settled; a++) {
         for (const path of paths) {
           const r = await postJson(path, payload);
           const url = findUrl(r.parsed);
-          if (url) { downloadVideoUrl(url, resolve); handled = true; break; }
+          if (url) { downloadVideoUrl(url); return; }
           const id = findId(r.parsed);
-          if (id) { poll(id, 0); handled = true; break; }
-          vdiag('agnes create ' + path + ' try' + (attempt + 1) + ': HTTP ' + r.status + ' ' + (r.data || '').slice(0, 110));
+          if (id) { videoId = id; break; }
+          vdiag('agnes create ' + path + ' try' + (a + 1) + ': HTTP ' + r.status + ' ' + (r.data || '').slice(0, 110));
         }
-        if (handled) return;
-        if (attempt < 6) await new Promise((w) => setTimeout(w, 45000));
+        if (!videoId && a < 6) await new Promise((w) => setTimeout(w, 45000));
       }
-      resolve(null);
-    })().catch(() => resolve(null));
+      if (!videoId) return done(null);
+      const outcome = await poll(videoId, 0);
+      // Their async moderation is flaky (the same prompt can pass or be
+      // rejected) — one fresh task is worth trying before giving up.
+      if (outcome === 'failed' && n < 1 && !settled) { vdiag('agnes: retrying with a fresh task'); return attempt(n + 1); }
+      if (outcome === 'failed') return done(null);
+    };
+    attempt(0).catch(() => done(null));
   });
 }
 
-/**
- * PRIORITY 2: NovAI video (cogvideox-flash, $0/generation forever).
- * OpenAI-compatible API at aiapi-pro.com/v1.
- */
 function tryNovAIVideo(prompt) {
   return new Promise((resolve) => {
     if (!NOVAI_API_KEY) return resolve(null);
