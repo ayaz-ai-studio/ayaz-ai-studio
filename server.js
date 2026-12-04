@@ -1802,11 +1802,13 @@ function trySiliconFlowVideo(prompt) {
     const startIdx = sfKeyIndex % keys.length;
     const ordered = keys.map((_, i) => keys[(startIdx + i) % keys.length]);
 
-    const tryKey = (ki) => {
+    const SF_MODELS = ['Wan-AI/Wan2.2-T2V-A14B', 'Wan-AI/Wan2.1-T2V-14B', 'Wan-AI/Wan2.1-T2V-1.3B'];
+    const tryKey = (ki, mi) => {
       if (ki >= ordered.length) return resolve(null);
+      if (mi >= SF_MODELS.length) return tryKey(ki + 1, 0);
       const key = ordered[ki];
       const body = JSON.stringify({
-        model: 'Wan-AI/Wan2.2-T2V-A14B',
+        model: SF_MODELS[mi],
         prompt: prompt.slice(0, 500),
         negative_prompt: 'cartoon, blurry, low quality',
       });
@@ -1827,17 +1829,17 @@ function trySiliconFlowVideo(prompt) {
           let requestId = null;
           try { requestId = JSON.parse(data).requestId; } catch (e) {}
           if (!requestId) {
-            // Key exhausted or error -> try next key
-            vdiag('sf key' + (ki + 1) + ': ' + data.slice(0, 120));
-            return tryKey(ki + 1);
+            // Key exhausted, model disabled, or error -> next model, then next key
+            vdiag('sf key' + (ki + 1) + ' ' + SF_MODELS[mi].split('/').pop() + ': ' + data.slice(0, 100));
+            return tryKey(ki, mi + 1);
           }
           // Mark this key as used for rotation
           sfKeyIndex = (startIdx + ki + 1) % keys.length;
           pollStatus(key, requestId, 0);
         });
       });
-      submitReq.on('timeout', () => { submitReq.destroy(); tryKey(ki + 1); });
-      submitReq.on('error', () => tryKey(ki + 1));
+      submitReq.on('timeout', () => { submitReq.destroy(); tryKey(ki, mi + 1); });
+      submitReq.on('error', () => tryKey(ki, mi + 1));
       submitReq.write(body);
       submitReq.end();
     };
@@ -1890,7 +1892,7 @@ function trySiliconFlowVideo(prompt) {
         .on('error', () => resolve(null));
     };
 
-    tryKey(0);
+    tryKey(0, 0);
   });
 }
 
@@ -1898,40 +1900,98 @@ function trySiliconFlowVideo(prompt) {
  * PRIORITY 1: Agnes AI video (agnes-video-2.5-flash, $0/sec limited time).
  * Use first — offer may end. OpenAI-compatible API.
  */
+/**
+ * Agnes AI video (agnes-video-2.5-flash, $0/sec limited time).
+ * Async API (vendor docs, verified 2026-12-04): POST create task with
+ * { model, prompt, mode: 'text', seconds: '5' } -> video_id, then poll
+ * GET /agnesapi?video_id=<id>&model_name=<model> until completed.
+ * Tries both create paths (/v1/video/generations, /v1/videos).
+ */
 function tryAgnesVideo(prompt) {
   return new Promise((resolve) => {
     if (!AGNES_API_KEY) return resolve(null);
-    const body = JSON.stringify({
-      model: 'agnes-video-2.5-flash',
-      prompt: prompt.slice(0, 500),
-    });
-    const req = https.request({
-      hostname: 'apihub.agnes-ai.com',
-      path: '/v1/video/generations',
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${AGNES_API_KEY}`,
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(body),
-      },
-      timeout: 30000,
-    }, (res) => {
-      let data = '';
-      res.on('data', (c) => data += c);
-      res.on('end', () => {
-        try {
-          const parsed = JSON.parse(data);
-          const url = parsed.data?.[0]?.url || parsed.url;
-          if (url) return downloadVideoUrl(url, resolve);
-        } catch (e) {}
-        vdiag('agnes: HTTP ' + res.statusCode + ' ' + data.slice(0, 120));
-        resolve(null);
+    const MODEL = 'agnes-video-2.5-flash';
+    const auth = { 'Authorization': `Bearer ${AGNES_API_KEY}`, 'Content-Type': 'application/json' };
+
+    const postJson = (path, payload) => new Promise((res2) => {
+      const body = JSON.stringify(payload);
+      const req = https.request({
+        hostname: 'apihub.agnes-ai.com', path, method: 'POST',
+        headers: { ...auth, 'Content-Length': Buffer.byteLength(body) },
+        timeout: 30000,
+      }, (r) => {
+        let data = '';
+        r.on('data', (c) => data += c);
+        r.on('end', () => {
+          let parsed = null;
+          try { parsed = JSON.parse(data); } catch (e) {}
+          res2({ status: r.statusCode, data, parsed });
+        });
       });
+      req.on('timeout', () => { req.destroy(); res2({ status: 0, data: 'timeout', parsed: null }); });
+      req.on('error', () => res2({ status: 0, data: 'network', parsed: null }));
+      req.write(body);
+      req.end();
     });
-    req.on('timeout', () => { req.destroy(); vdiag('agnes: timeout'); resolve(null); });
-    req.on('error', () => { vdiag('agnes: network error'); resolve(null); });
-    req.write(body);
-    req.end();
+
+    const getJson = (path) => new Promise((res2) => {
+      https.get({
+        hostname: 'apihub.agnes-ai.com', path,
+        headers: { 'Authorization': `Bearer ${AGNES_API_KEY}` },
+        timeout: 20000,
+      }, (r) => {
+        let data = '';
+        r.on('data', (c) => data += c);
+        r.on('end', () => {
+          let parsed = null;
+          try { parsed = JSON.parse(data); } catch (e) {}
+          res2({ status: r.statusCode, data, parsed });
+        });
+      }).on('timeout', function () { this.destroy(); res2({ status: 0, data: 'timeout', parsed: null }); })
+        .on('error', () => res2({ status: 0, data: 'network', parsed: null }));
+    });
+
+    const findUrl = (o) => {
+      if (!o || typeof o !== 'object') return null;
+      const cands = [o.url, o.video_url, o.output_url, o.download_url,
+        o.data?.url, o.data?.video_url, o.data?.[0]?.url,
+        o.result?.url, o.result?.video_url, o.output?.url];
+      for (const u of cands) if (typeof u === 'string' && /^https?:\/\//.test(u)) return u;
+      return null;
+    };
+    const findId = (o) => {
+      if (!o || typeof o !== 'object') return null;
+      const cands = [o.video_id, o.task_id, o.id, o.data?.video_id, o.data?.task_id, o.data?.id, o.data?.[0]?.id];
+      for (const v of cands) if (typeof v === 'string' && v.length > 3) return v;
+      return null;
+    };
+
+    const poll = async (videoId, attempts) => {
+      if (attempts > 40) { vdiag('agnes: poll timeout'); return resolve(null); }
+      const r = await getJson('/agnesapi?video_id=' + encodeURIComponent(videoId) + '&model_name=' + MODEL);
+      const p = r.parsed || {};
+      const status = (p.status || p.data?.status || '').toString().toLowerCase();
+      const url = findUrl(p);
+      if (url && (status === 'completed' || status === 'succeeded' || status === 'success' || status === '')) {
+        return downloadVideoUrl(url, resolve);
+      }
+      if (status === 'failed' || status === 'error') { vdiag('agnes: task failed ' + JSON.stringify(p).slice(0, 120)); return resolve(null); }
+      setTimeout(() => poll(videoId, attempts + 1), 5000);
+    };
+
+    (async () => {
+      const payload = { model: MODEL, prompt: prompt.slice(0, 500), mode: 'text', seconds: '5' };
+      const paths = ['/v1/video/generations', '/v1/videos'];
+      for (const path of paths) {
+        const r = await postJson(path, payload);
+        const url = findUrl(r.parsed);
+        if (url) return downloadVideoUrl(url, resolve);
+        const id = findId(r.parsed);
+        if (id) return poll(id, 0);
+        vdiag('agnes create ' + path + ': HTTP ' + r.status + ' ' + (r.data || '').slice(0, 110));
+      }
+      resolve(null);
+    })().catch(() => resolve(null));
   });
 }
 
@@ -2294,17 +2354,17 @@ async function runVideoJob(jobId, email, prompt, duration, motion, seed) {
     let videoBuffer = null;
     let source = null;
 
-    // PRIORITY 1: NovAI (cogvideox-flash, $0/generation forever, 2-3 min — fastest free)
+    // PRIORITY 1: Agnes AI (async 2.5-flash — fastest when working)
     try {
-      const v = await tryNovAIVideo(prompt);
-      if (v && v.length > 10000) { videoBuffer = v; source = 'novai-cogvideox-flash'; }
+      const v = await tryAgnesVideo(prompt);
+      if (v && v.length > 10000) { videoBuffer = v; source = 'agnes-video-2.5-flash'; }
     } catch (e) {}
 
-    // PRIORITY 2: Agnes AI (limited-time $0/sec)
+    // PRIORITY 2: NovAI (cogvideox-flash, $0/generation forever — can be very slow)
     if (!videoBuffer) {
       try {
-        const v = await tryAgnesVideo(prompt);
-        if (v && v.length > 10000) { videoBuffer = v; source = 'agnes-video-2.5-flash'; }
+        const v = await tryNovAIVideo(prompt);
+        if (v && v.length > 10000) { videoBuffer = v; source = 'novai-cogvideox-flash'; }
       } catch (e) {}
     }
 
