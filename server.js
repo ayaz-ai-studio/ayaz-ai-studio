@@ -1982,13 +1982,21 @@ function tryAgnesVideo(prompt) {
     (async () => {
       const payload = { model: MODEL, prompt: prompt.slice(0, 500), mode: 'text', seconds: '5' };
       const paths = ['/v1/video/generations', '/v1/videos'];
-      for (const path of paths) {
-        const r = await postJson(path, payload);
-        const url = findUrl(r.parsed);
-        if (url) return downloadVideoUrl(url, resolve);
-        const id = findId(r.parsed);
-        if (id) return poll(id, 0);
-        vdiag('agnes create ' + path + ': HTTP ' + r.status + ' ' + (r.data || '').slice(0, 110));
+      // Agnes free tier runs a shared queue: "video_queue_full" (503) is
+      // common at busy times. Retry the create for ~5 minutes before
+      // giving up — the async job system makes the wait invisible.
+      for (let attempt = 0; attempt < 7; attempt++) {
+        let handled = false;
+        for (const path of paths) {
+          const r = await postJson(path, payload);
+          const url = findUrl(r.parsed);
+          if (url) { downloadVideoUrl(url, resolve); handled = true; break; }
+          const id = findId(r.parsed);
+          if (id) { poll(id, 0); handled = true; break; }
+          vdiag('agnes create ' + path + ' try' + (attempt + 1) + ': HTTP ' + r.status + ' ' + (r.data || '').slice(0, 110));
+        }
+        if (handled) return;
+        if (attempt < 6) await new Promise((w) => setTimeout(w, 45000));
       }
       resolve(null);
     })().catch(() => resolve(null));
