@@ -1785,6 +1785,15 @@ function tryHFVideo(prompt) {
  * keys reporting insufficient balance are skipped for this call.
  * Resolves video bytes or null.
  */
+/* Video provider diagnostics: last failure reasons, surfaced on failed jobs */
+let videoDiag = [];
+function vdiag(s) {
+  try {
+    videoDiag.push(String(s).slice(0, 200));
+    if (videoDiag.length > 12) videoDiag.shift();
+  } catch (e) {}
+}
+
 function trySiliconFlowVideo(prompt) {
   return new Promise((resolve) => {
     if (!SILICONFLOW_KEYS.length) return resolve(null);
@@ -1819,6 +1828,7 @@ function trySiliconFlowVideo(prompt) {
           try { requestId = JSON.parse(data).requestId; } catch (e) {}
           if (!requestId) {
             // Key exhausted or error -> try next key
+            vdiag('sf key' + (ki + 1) + ': ' + data.slice(0, 120));
             return tryKey(ki + 1);
           }
           // Mark this key as used for rotation
@@ -1833,7 +1843,7 @@ function trySiliconFlowVideo(prompt) {
     };
 
     const pollStatus = (key, requestId, attempts) => {
-      if (attempts > 40) return resolve(null); // ~10 min max
+      if (attempts > 40) { vdiag('sf: poll timeout'); return resolve(null); } // ~10 min max
       const body = JSON.stringify({ requestId });
       const statusReq = https.request({
         hostname: 'api.siliconflow.com',
@@ -1854,6 +1864,7 @@ function trySiliconFlowVideo(prompt) {
           if (parsed.status === 'Succeed' && parsed.results?.videos?.[0]?.url) {
             downloadVideo(parsed.results.videos[0].url);
           } else if (parsed.status === 'Failed') {
+            vdiag('sf: task failed');
             resolve(null);
           } else {
             setTimeout(() => pollStatus(key, requestId, attempts + 1), 15000);
@@ -1913,11 +1924,12 @@ function tryAgnesVideo(prompt) {
           const url = parsed.data?.[0]?.url || parsed.url;
           if (url) return downloadVideoUrl(url, resolve);
         } catch (e) {}
+        vdiag('agnes: HTTP ' + res.statusCode + ' ' + data.slice(0, 120));
         resolve(null);
       });
     });
-    req.on('timeout', () => { req.destroy(); resolve(null); });
-    req.on('error', () => resolve(null));
+    req.on('timeout', () => { req.destroy(); vdiag('agnes: timeout'); resolve(null); });
+    req.on('error', () => { vdiag('agnes: network error'); resolve(null); });
     req.write(body);
     req.end();
   });
@@ -1956,18 +1968,19 @@ function tryNovAIVideo(prompt) {
           const taskId = parsed.id || parsed.task_id;
           if (taskId) return pollNovAI(taskId, 0, resolve);
         } catch (e) {}
+        vdiag('novai submit: HTTP ' + res.statusCode + ' ' + data.slice(0, 120));
         resolve(null);
       });
     });
-    req.on('timeout', () => { req.destroy(); resolve(null); });
-    req.on('error', () => resolve(null));
+    req.on('timeout', () => { req.destroy(); vdiag('novai: submit timeout'); resolve(null); });
+    req.on('error', () => { vdiag('novai: network error'); resolve(null); });
     req.write(body);
     req.end();
   });
 }
 
 function pollNovAI(taskId, attempts, resolve) {
-  if (attempts > 40) return resolve(null);
+  if (attempts > 20) { vdiag('novai: poll timeout (task never finished)'); return resolve(null); }
   https.get({
     hostname: 'aiapi-pro.com',
     path: `/v1/video/generations/${taskId}?model=cogvideox-flash`,
@@ -1984,7 +1997,7 @@ function pollNovAI(taskId, attempts, resolve) {
         if ((status === 'succeeded' || status === 'completed') && url) {
           return downloadVideoUrl(url, resolve);
         }
-        if (status === 'failed') return resolve(null);
+        if (status === 'failed') { vdiag('novai: task status failed'); return resolve(null); }
       } catch (e) {}
       setTimeout(() => pollNovAI(taskId, attempts + 1, resolve), 15000);
     });
@@ -2016,6 +2029,7 @@ function tryPollinationsVideo(prompt) {
     https.get(url, { timeout: 120000 }, (res) => {
       const ct = (res.headers['content-type'] || '').toLowerCase();
       if (res.statusCode !== 200 || !ct.startsWith('video/')) {
+        vdiag('pollinations-video: HTTP ' + res.statusCode);
         res.resume();
         return resolve(null);
       }
@@ -2275,6 +2289,7 @@ async function runVideoJob(jobId, email, prompt, duration, motion, seed) {
   const job = videoJobs[jobId];
   if (!job) return;
   job.status = 'processing';
+  videoDiag = [];
   try {
     let videoBuffer = null;
     let source = null;
@@ -2301,6 +2316,14 @@ async function runVideoJob(jobId, email, prompt, duration, motion, seed) {
       } catch (e) {}
     }
 
+    // PRIORITY 4: Pollinations video (fails fast when their free window is closed)
+    if (!videoBuffer) {
+      try {
+        const v = await tryPollinationsVideo(prompt);
+        if (v && v.length > 10000) { videoBuffer = v; source = 'pollinations-video'; }
+      } catch (e) {}
+    }
+
     if (videoBuffer) {
       const videoPath = tmpName('videojob', 'mp4');
       fs.writeFileSync(videoPath, videoBuffer);
@@ -2313,6 +2336,7 @@ async function runVideoJob(jobId, email, prompt, duration, motion, seed) {
     } else {
       job.status = 'failed';
       job.error = 'All video providers failed. Please try again.';
+      job.diag = videoDiag.slice();
     }
   } catch (e) {
     job.status = 'failed';
@@ -2345,6 +2369,11 @@ app.post('/api/video-jobs', optionalAuth, express.json({ limit: '1mb' }), (req, 
 app.get('/api/video-jobs/:id', optionalAuth, (req, res) => {
   const job = videoJobs[req.params.id];
   if (!job) return res.status(404).json({ error: 'job not found' });
+  // Failed jobs carry only diagnostics (no video file) — the unguessable
+  // jobId is enough to read them, so IP changes can't hide a failure reason.
+  if (job.status === 'failed') {
+    return res.json({ status: 'failed', error: job.error, diag: job.diag || [] });
+  }
   if (job.email !== usageKeyFor(req)) return res.status(403).json({ error: 'not your job' });
 
   if (job.status === 'done') {
