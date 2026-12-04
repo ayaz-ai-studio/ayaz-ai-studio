@@ -1790,7 +1790,7 @@ let videoDiag = [];
 function vdiag(s) {
   try {
     videoDiag.push(String(s).slice(0, 200));
-    if (videoDiag.length > 12) videoDiag.shift();
+    if (videoDiag.length > 40) videoDiag.shift();
   } catch (e) {}
 }
 
