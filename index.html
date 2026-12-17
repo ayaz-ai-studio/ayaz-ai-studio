@@ -1148,14 +1148,7 @@
   .adbar { height: 8px; background: var(--border); border-radius: 4px; margin: 12px 0; overflow: hidden; }
   #adBarFill { height: 100%; width: 0%; background: linear-gradient(90deg, #15803d, #22c55e); transition: width 1s linear; }
   .adnote { font-size: 12px; color: var(--muted); text-align: center; }
-  /* ── Adsterra ad slots (hidden until ADSTERRA_CONFIG.enabled = true) ── */
-  .adsterra-slot { width: 100%; display: flex; justify-content: center; align-items: center;
     overflow: hidden; margin: 0 auto; }
-  .adsterra-banner { min-height: 50px; padding: 6px 0; background: transparent; }
-  @media (min-width: 760px){ .adsterra-banner { min-height: 90px; } }
-  .adsterra-native { margin: 14px auto; max-width: 640px; padding: 0 16px; }
-  body.ads-live #adsterraBannerTop { display: flex !important; }
-  body.ads-live #adsterraNativeImagine { display: block !important; }
   /* toast */
   #toast { position: fixed; bottom: 90px; left: 50%; z-index: 200; max-width: 92%;
     transform: translateX(-50%) translateY(120px); background: #222; color: #fff;
@@ -1462,19 +1455,8 @@
   <button id="topRightBtn" onclick="toggleBotPanel()" title="Chat with Ayaz Bot" aria-label="Chat with Ayaz Bot">💬</button>
 </header>
 
-<!-- ══════════ Adsterra Banner (728x90 desktop / 320x50 mobile) ══════════
-     HOW TO ENABLE:
-     1. In your Adsterra dashboard create a Banner ad unit.
-     2. Copy the embed code Adsterra gives you.
-     3. Paste it inside the div below (replacing the comment).
-     4. Set ADSTERRA_CONFIG.enabled = true at the top of the <script>.
-     While enabled:false this whole slot stays hidden. -->
-<div id="adsterraBannerTop" class="adsterra-slot adsterra-banner" style="display:none">
-  <!-- Adsterra Banner - Replace with your ad code.
-       Paste Adsterra's banner "invoke" snippet here (the async script tag
-       plus its container div, e.g. id="container-YOUR_BANNER_ID").
-  -->
-</div>
+
+
 
 <div id="drawerOverlay" onclick="toggleDrawer(false)"></div>
 <aside id="drawer">
@@ -1556,15 +1538,8 @@
       </div>
       <div class="featgrid" id="featGrid"></div>
 
-      <!-- ══════════ Adsterra Native Ad (between templates) ══════════
-           HOW TO ENABLE:
-           1. In your Adsterra dashboard create a Native Banner ad unit.
-           2. Copy the embed code and paste it inside the div below.
-           3. Set ADSTERRA_CONFIG.enabled = true at the top of the <script>.
-           While enabled:false this slot stays hidden. -->
-      <div id="adsterraNativeImagine" class="adsterra-slot adsterra-native" style="display:none">
-        <!-- Adsterra Native - Replace with your ad code -->
-      </div>
+      
+      
 
       <div class="secttl">✨ Trending styles</div>
       <div id="stylesRow"></div>
@@ -2225,7 +2200,7 @@
     <div class="pm-head">
       <button class="pm-x" onclick="closeInfo('mPricing')" aria-label="Close">✕</button>
     </div>
-    <h2 class="pm-title">Access to premium intelligence</h2>
+    <h2 class="pm-title">Ayaz AI Studio plans</h2>
     <p class="pm-sub">Upgrade to <span id="pmTierName">Ayaz Pro</span> to get:</p>
     <div class="pm-tabs">
       <button class="pm-tab on" data-ptab="pro" onclick="switchProTab('pro')">Ayaz Pro</button>
@@ -2256,7 +2231,7 @@
       <div id="pmFeatList"></div>
     </div>
     <div class="pm-offer" id="pmOffer"></div>
-    <button class="pm-claim" onclick="claimProOffer()">Claim limited-time offer</button>
+    <button class="pm-claim" onclick="claimProOffer()">Paid plans coming soon</button>
     <div class="pm-legal"><a onclick="closeInfo('mPricing');openInfo('mTerms')">Terms</a> | <a onclick="closeInfo('mPricing');openInfo('mPrivacy')">Privacy Policy</a></div>
   </div>
 </div>
@@ -2560,12 +2535,7 @@
 <!-- REWARDED AD -->
 <div id="adModal" class="admodal">
   <div class="adbox">
-    <!-- ═══════════════════════════════════════════════════════════════
-         ADSTERRA_PLACEHOLDER: when AD_PROVIDER="adsterra", load the
-         Adsterra rewarded-ad script/unit here. Call
-         POST /api/watch-ad-complete ONLY after the provider's
-         server-side postback verifies the completed view (anti-fraud).
-         ═══════════════════════════════════════════════════════════════ -->
+    
     <div class="adfake">📺 Sponsored Ad<br><small style="font-size:13px;opacity:.6">(simulated — real ads coming soon)</small></div>
     <div class="adcount"><span id="adTimer">30</span><span style="font-size:16px"> sec</span></div>
     <div class="adbar"><div id="adBarFill"></div></div>
@@ -2591,37 +2561,7 @@
    Set to '' to hide the bar entirely.
    ═══════════════════════════════════════════════════════════════ */
 const NOTICE_MSG = "";
-/* ═══════════════════════════════════════════════════════════════
-   ADSTERRA AD CONFIG — fill these in from your Adsterra dashboard
-   (https://beta.adsterra.com/) and set enabled:true to go live.
-   Until then, enabled:false keeps every ad slot hidden — no
-   broken iframes, no console errors, nothing user-visible.
-   ═══════════════════════════════════════════════════════════════ */
-const ADSTERRA_CONFIG = {
-  enabled: false,                 // ← set true after pasting your IDs
-  publisherId: 'YOUR_PUBLISHER_ID', // Adsterra account / publisher key
-  bannerId: 'YOUR_BANNER_ID',       // 728x90 (desktop) / 320x50 (mobile) banner key
-  nativeId: 'YOUR_NATIVE_ID',       // Native banner key
-  popunderScript: ''                // Paste full Adsterra popunder script URL here, e.g. 'https://....js'
-};
-/* Load Adsterra banner/native ad units once the config is live. */
-function loadAdsterraAds(){
-  if(!ADSTERRA_CONFIG.enabled) return;
-  /* Banner + native units are rendered by the inline snippets placed
-     in the HTML below (search "Adsterra Banner" / "Adsterra Native").
-     This loader only fires the popunder trigger helper — real unit
-     scripts come from Adsterra's own embed codes you paste there. */
-  document.body.classList.add('ads-live');
-}
-/* Popunder trigger — call on rewarded-ad click when enabled. */
-function triggerAdsterraPopunder(){
-  if(!ADSTERRA_CONFIG.enabled || !ADSTERRA_CONFIG.popunderScript) return;
-  const s = document.createElement('script');
-  s.src = ADSTERRA_CONFIG.popunderScript;
-  s.async = true;
-  document.body.appendChild(s);
-}
-window.addEventListener('DOMContentLoaded', loadAdsterraAds);
+/* Third-party ad networks removed (AdSense review): rewarded bonuses use the simulated flow only. */
 function showNotice(){
   if(!NOTICE_MSG) return;
   if(localStorage.getItem('aas_notice_dismissed') === NOTICE_MSG) return;
@@ -3939,9 +3879,9 @@ var PRO_TIERS = {
       ['hammer', 'Create apps with a single prompt'],
       ['ban', 'No ads']
     ],
-    offer: { save: 'Limited time offer – Save 67%',
-      line1: 'Get 3 months for Rs 2,499.00',
-      line2: 'Rs 833.33/month, paid upfront. Renews at Rs 2,999.00/month.' } },
+    offer: { save: 'Coming soon — not on sale yet',
+      line1: 'Paid plans are not available yet.',
+      line2: 'Your free plan stays free. No payment is taken on this site.' } },
   plus: { name: 'Plus',
     feats: [
       ['circle-slash', 'Everything in Ayaz Pro'],
@@ -3954,9 +3894,7 @@ var PRO_TIERS = {
       ['hammer', 'Create apps & sites with one prompt'],
       ['key', 'API access for developers']
     ],
-    offer: { save: 'Limited time offer – Save 60%',
-      line1: 'Get 3 months for Rs 4,999.00',
-      line2: 'Rs 1,666.33/month, paid upfront. Renews at Rs 5,999.00/month.' } },
+    offer: { save: 'Coming soon — not on sale yet', line1: 'Paid plans are not available yet.', line2: 'Your free plan stays free. No payment is taken on this site.' } },
   heavy: { name: 'Heavy',
     feats: [
       ['circle-slash', 'Everything in Plus'],
@@ -3969,9 +3907,7 @@ var PRO_TIERS = {
       ['hammer', 'Build & deploy full projects'],
       ['users', '5 team seats included']
     ],
-    offer: { save: 'Limited time offer – Save 55%',
-      line1: 'Get 3 months for Rs 9,999.00',
-      line2: 'Rs 3,333.00/month, paid upfront. Renews at Rs 11,999.00/month.' } }
+    offer: { save: 'Coming soon — not on sale yet', line1: 'Paid plans are not available yet.', line2: 'Your free plan stays free. No payment is taken on this site.' } }
 };
 var PRO_ICONS = {
   'circle-slash': '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><line x1="5.5" y1="5.5" x2="18.5" y2="18.5"/></svg>',
@@ -4520,13 +4456,6 @@ function watchAd(){
   if(needAuth()) return;
   const btn = document.getElementById('adBtn');
   if(btn && btn.disabled) return;
-  /* Adsterra popunder: when the config is live, fire the real ad first.
-     The simulated 30s countdown below only runs while ads are disabled. */
-  if(ADSTERRA_CONFIG.enabled && ADSTERRA_CONFIG.popunderScript){
-    triggerAdsterraPopunder();
-    /* With a real ad network the provider confirms the view; until the
-       server-side postback is wired, keep the simulated credit flow. */
-  }
   document.getElementById('adModal').classList.add('show');
   let t = 30;
   const timerEl = document.getElementById('adTimer');

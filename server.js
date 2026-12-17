@@ -63,6 +63,12 @@ const BLOG_SLUGS = new Set([
   'ai-video-prompts-guide',
   'ai-art-styles-explained',
   'ai-wolf-short-387000-views-case-study',
+  'running-six-small-channels-lessons',
+  'factsignal-urdu-30-day-facts-series',
+  'signal-beyond-earth-shorts-vs-long-videos',
+  'zaya-survives-animated-series-pilot-first',
+  'ai-flow-cinema-made-with-ai-label',
+  'adsense-rejected-what-we-fixed',
 ]);
 app.get('/blog/:slug', (req, res) => {
   if (!BLOG_SLUGS.has(req.params.slug)) return res.status(404).send('Article not found');
@@ -1081,15 +1087,12 @@ function baseLimitsFor(key) {
 /* ------------------------------------------------------------------ */
 /* Rewarded ads (simulated for now)                                     */
 /*                                                                     */
-/* AD_PROVIDER = "simulated" | "adsterra"                               */
+/* AD_PROVIDER = "simulated"                               */
 /* "simulated": frontend shows a 30s countdown, then calls              */
 /*   POST /api/watch-ad-complete.                                       */
-/* "adsterra": frontend must load Adsterra's rewarded-ad unit (see     */
-/*   ADSTERRA_PLACEHOLDER comment in public/index.html) and call       */
-/*   /api/watch-ad-complete ONLY after the provider's server-side      */
-/*   postback verifies the completed view (anti-fraud).                 */
+/* Third-party ad networks removed for AdSense review. */
 /* ------------------------------------------------------------------ */
-const AD_PROVIDER = 'simulated'; // Adsterra removed: rewarded ads always use the simulated flow
+const AD_PROVIDER = 'simulated'; // rewarded ads always use the simulated flow
 const MAX_ADS_PER_DAY = 5;      // max rewarded-ad watches per user per day
 const AD_REWARD_IMAGES = 2;     // +images per completed ad watch
 const AD_REWARD_VIDEOS = 2;     // +videos per completed ad watch
@@ -1196,7 +1199,7 @@ app.post('/api/watch-ad-start', requireAuth, (req, res) => {
  * Requires a prior POST /api/watch-ad-start with >= 30s elapsed, otherwise
  * rejected (400). The start record is single-use: cleared after completion.
  * Simulated mode: frontend calls start when the 30s countdown begins.
- * Adsterra mode: call ONLY after server-side postback verifies the view.
+ * (Removed ad-network mode: postback verification no longer used.)
  */
 app.post('/api/watch-ad-complete', requireAuth, (req, res) => {
   const email = req.authEmail;
